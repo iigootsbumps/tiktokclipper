@@ -12,6 +12,7 @@ from pathlib import Path
 
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # hide console flashes on Windows
 APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 os.environ["PATH"] = str(APP_DIR) + os.pathsep + os.environ.get("PATH", "")  # use bundled ffmpeg.exe
 
 HOOK_WORDS = {
@@ -47,7 +48,7 @@ def transcribe(video: Path, workdir: Path, model_size: str):
         return json.loads(cache.read_text())
     from faster_whisper import WhisperModel
     print(f"Transcribing with Whisper '{model_size}' (first run downloads the model)...")
-    model = WhisperModel(model_size, compute_type="auto")
+    model = WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
     segments, info = model.transcribe(str(video), word_timestamps=True, vad_filter=True)
     words = []
     for seg in segments:
@@ -135,6 +136,8 @@ def call_llm(picker, prompt, model):
             headers={"Content-Type": "application/json"},
         )
         return json.loads(urllib.request.urlopen(req, timeout=600).read())["response"]
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise RuntimeError("The 'anthropic' picker needs a paid API key. Choose 'heuristic' (free) or 'ollama' instead.")
     req = urllib.request.Request(
         "https://api.anthropic.com/v1/messages",
         data=json.dumps({"model": model, "max_tokens": 1500,
