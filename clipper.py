@@ -41,19 +41,28 @@ def get_video(source: str, workdir: Path) -> Path:
 
 
 # --------------------------------------------------------------- transcribe
-def transcribe(video: Path, workdir: Path, model_size: str):
-    cache = workdir / "transcript.json"
+def transcribe(video: Path, workdir: Path, model_size: str, language=None):
+    cache = workdir / f"transcript_{model_size}_{language or 'auto'}.json"
     if cache.exists():
         print("Using cached transcript.")
         return json.loads(cache.read_text())
     from faster_whisper import WhisperModel
-    print(f"Transcribing with Whisper '{model_size}' (first run downloads the model)...")
+    print(f"Transcribing with Whisper '{model_size}', language={language or 'auto'} "
+          "(first run downloads the model)...")
     model = WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
-    segments, info = model.transcribe(str(video), word_timestamps=True, vad_filter=True)
-    words = []
+    segments, info = model.transcribe(
+        str(video), language=language, word_timestamps=True, vad_filter=True,
+        beam_size=1, condition_on_previous_text=False,
+    )
+    print(f"Detected language: {info.language} ({info.language_probability:.0%})")
+    words, last_pct = [], -1
     for seg in segments:
         for w in seg.words or []:
             words.append({"w": w.word.strip(), "s": round(w.start, 2), "e": round(w.end, 2)})
+        pct = int(100 * seg.end / info.duration) if info.duration else 0
+        if pct // 5 > last_pct // 5:
+            print(f"  transcribing... {pct}%")
+            last_pct = pct
     cache.write_text(json.dumps(words))
     return words
 
@@ -236,14 +245,14 @@ def render_clip(video, words, clip, out_path, layout):
 
 
 def process(source, num=6, min_len=30, max_len=75, picker="heuristic", llm_model=None,
-            whisper="small", layout="crop", out="clips"):
+            whisper="small", layout="crop", out="clips", language="en"):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     work = out / "_work"
     work.mkdir(exist_ok=True)
 
     video = get_video(source, work)
-    words = transcribe(video, work, whisper)
+    words = transcribe(video, work, whisper, None if language in (None, "", "auto") else language)
     if not words:
         raise RuntimeError("No speech found in the video.")
     sents = to_sentences(words)
@@ -276,9 +285,10 @@ def main():
     ap.add_argument("--llm-model", default=None, help="model name for ollama/anthropic")
     ap.add_argument("--whisper", default="small", help="tiny/base/small/medium/large-v3")
     ap.add_argument("--layout", choices=["crop", "blur"], default="crop")
+    ap.add_argument("--language", default="en", help="spoken language code (en, nl, es...) or 'auto'")
     ap.add_argument("--out", default="clips", help="output folder")
     a = ap.parse_args()
-    process(a.source, a.num, a.min, a.max, a.picker, a.llm_model, a.whisper, a.layout, a.out)
+    process(a.source, a.num, a.min, a.max, a.picker, a.llm_model, a.whisper, a.layout, a.out, a.language)
 
 
 if __name__ == "__main__":

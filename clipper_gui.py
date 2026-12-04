@@ -30,7 +30,8 @@ class App(tk.Tk):
         self.max_len = tk.IntVar(value=75)
         self.layout = tk.StringVar(value="crop")
         self.picker = tk.StringVar(value="heuristic")
-        self.whisper = tk.StringVar(value="small")
+        self.whisper = tk.StringVar(value="base")
+        self.language = tk.StringVar(value="en")
 
         pad = {"padx": 8, "pady": 4}
         f = ttk.Frame(self)
@@ -64,6 +65,10 @@ class App(tk.Tk):
         ttk.Combobox(o, textvariable=self.whisper,
                      values=["tiny", "base", "small", "medium", "large-v3"], width=10,
                      state="readonly").grid(row=2, column=1, columnspan=2, sticky="w", **pad)
+        ttk.Label(o, text="Language:").grid(row=2, column=3, sticky="e", **pad)
+        ttk.Combobox(o, textvariable=self.language,
+                     values=["en", "auto", "nl", "es", "de", "fr", "pt", "it"], width=10,
+                     state="readonly").grid(row=2, column=4, columnspan=2, sticky="w", **pad)
 
         self.btn = ttk.Button(self, text="Make clips", command=self.start)
         self.btn.pack(pady=6)
@@ -114,7 +119,7 @@ class App(tk.Tk):
         try:
             out = clipper.process(src, self.num.get(), self.min_len.get(), self.max_len.get(),
                                   self.picker.get(), None, self.whisper.get(), self.layout.get(),
-                                  self.out_dir.get())
+                                  self.out_dir.get(), self.language.get())
             if os.name == "nt":
                 os.startfile(out)
         except Exception:
