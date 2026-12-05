@@ -7,7 +7,7 @@ Usage:
   python clipper.py "https://youtube.com/watch?v=XXXX" -n 8
   python clipper.py my_video.mp4 -n 5 --picker ollama --layout blur
 """
-import argparse, json, os, re, subprocess, sys, urllib.request
+import argparse, json, os, re, subprocess, sys, time, urllib.request
 from pathlib import Path
 
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # hide console flashes on Windows
@@ -24,20 +24,48 @@ HOOK_WORDS = {
 
 
 # ----------------------------------------------------------------- download
-def get_video(source: str, workdir: Path) -> Path:
+def slugify(t):
+    t = re.sub(r"[^\w\- ]+", "", t, flags=re.UNICODE).strip()
+    return t[:60].strip() or "video"
+
+
+def resolve_source(source, out):
+    """Return (project_dir, local_video_or_None, title)."""
     if os.path.isfile(source):
-        return Path(source)
-    out = workdir / "source.mp4"
-    if out.exists():
-        return out
+        title = Path(source).stem
+        return Path(out) / slugify(title), Path(source), title
+    import yt_dlp
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True}) as ydl:
+        info = ydl.extract_info(source, download=False)
+    title = info.get("title") or "video"
+    return Path(out) / slugify(title), None, title
+
+
+def download(source, dest: Path) -> Path:
+    if dest.exists():
+        return dest
     print("Downloading video...")
     import yt_dlp
     opts = {"format": "bv*[height<=1080]+ba/b[height<=1080]/b", "merge_output_format": "mp4",
-            "outtmpl": str(out), "quiet": True, "no_warnings": True, "noprogress": True,
-            "ffmpeg_location": str(APP_DIR)}
+            "outtmpl": str(dest), "quiet": True, "no_warnings": True, "noprogress": True,
+            "noplaylist": True, "ffmpeg_location": str(APP_DIR)}
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([source])
-    return out
+    return dest
+
+
+def clean_title(t):
+    t = re.sub(r"^(?:(?:so|and|but|um+|uh+|okay|ok|well|like|yeah)[,\s]+)+", "", t.strip(), flags=re.I)
+    t = t.rstrip(" .,!;:")
+    if len(t) > 60:
+        t = t[:60].rsplit(" ", 1)[0] + "\u2026"
+    return t[:1].upper() + t[1:]
+
+
+def make_thumb(src, t, dest, height):
+    subprocess.run(["ffmpeg", "-y", "-ss", f"{t:.2f}", "-i", str(src), "-frames:v", "1",
+                    "-vf", f"scale=-2:{height}", str(dest)],
+                   creationflags=NOWIN, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 # --------------------------------------------------------------- transcribe
@@ -111,7 +139,7 @@ def heuristic_pick(sents, n, min_len, max_len):
             if re.search(r"[.!?]$", sents[k]["text"]):
                 score += 0.5                                         # clean ending
             cands.append({"start": sents[i]["s"], "end": sents[k]["e"], "score": score,
-                          "title": first[:60]})
+                          "title": clean_title(first)})
     return top_non_overlapping(cands, n)
 
 
@@ -185,7 +213,7 @@ def llm_pick(sents, n, min_len, max_len, picker, model):
                 en = min(ends, key=lambda x: abs(x - float(it["end"])))
                 if min_len * 0.7 <= en - st <= max_len * 1.3:
                     cands.append({"start": st, "end": en, "score": float(it.get("score", 5)),
-                                  "title": str(it.get("title", ""))[:60]})
+                                  "title": clean_title(str(it.get("title", "")))})
             except Exception:
                 continue
     return top_non_overlapping(cands, n)
@@ -248,11 +276,13 @@ def process(source, num=6, min_len=30, max_len=75, picker="heuristic", llm_model
             whisper="small", layout="crop", out="clips", language="en"):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    work = out / "_work"
-    work.mkdir(exist_ok=True)
-
-    video = get_video(source, work)
-    words = transcribe(video, work, whisper, None if language in (None, "", "auto") else language)
+    print("Looking up video...")
+    project, local, title = resolve_source(source, out)
+    work = project / "_work"
+    work.mkdir(parents=True, exist_ok=True)
+    video = local or download(source, work / "source.mp4")
+    lang = None if language in (None, "", "auto") else language
+    words = transcribe(video, work, whisper, lang)
     if not words:
         raise RuntimeError("No speech found in the video.")
     sents = to_sentences(words)
@@ -266,13 +296,27 @@ def process(source, num=6, min_len=30, max_len=75, picker="heuristic", llm_model
             print("LLM returned nothing usable, falling back to heuristic picker.")
             clips = heuristic_pick(sents, num, min_len, max_len)
 
+    for f in project.glob("clip_*"):
+        f.unlink()
+    src_thumb = project / "source_thumb.png"
+    make_thumb(video, max(1.0, words[-1]["e"] * 0.1), src_thumb, 56)
+    entry = {"title": title, "video": str(video), "thumb": str(src_thumb),
+             "folder": str(project), "created": time.strftime("%b %d"), "clips": []}
+
     print(f"\nRendering {len(clips)} clips...")
     for i, c in enumerate(clips, 1):
         name = f"clip_{i:02d}_{int(c['start'])}s.mp4"
-        print(f"  {name}  ({c['end'] - c['start']:.0f}s)  {c['title']}")
-        render_clip(video, words, c, out / name, layout)
-    print(f"\nDone. Clips are in: {out.resolve()}")
-    return out
+        print(f"  [{i}/{len(clips)}] {name}  ({c['end'] - c['start']:.0f}s)  {c['title']}")
+        render_clip(video, words, c, project / name, layout)
+        stem = Path(name).stem
+        make_thumb(project / name, 1.0, project / f"{stem}_s.png", 56)
+        make_thumb(project / name, 1.0, project / f"{stem}_l.png", 320)
+        entry["clips"].append({"file": str(project / name), "title": c["title"],
+                               "start": c["start"], "end": c["end"],
+                               "thumb": str(project / f"{stem}_s.png"),
+                               "thumb_large": str(project / f"{stem}_l.png")})
+    print(f"\nDone. {len(clips)} clips saved in: {project}")
+    return entry
 
 
 def main():
